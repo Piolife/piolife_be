@@ -50,6 +50,9 @@ export class PharmacySale {
   @Prop()
   withDelivery?: boolean;
 
+  @Prop({ default: 0 })
+  deliveryFee?: number;
+
   @Prop()
   prescriptionId?: string;
 }

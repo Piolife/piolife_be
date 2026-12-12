@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
@@ -15,6 +16,7 @@ import {
 import { CreateLabOrderDto } from './dto/laborder.dto';
 import { WalletService } from 'src/wallet/wallet.service';
 import { MedLabOrder, MedLabOrderDocument } from './schema/laborder.schema';
+import { User, UserDocument } from 'src/user/Schema/user.schema';
 
 @Injectable()
 export class MedLabStockService {
@@ -25,6 +27,7 @@ export class MedLabStockService {
     private readonly walletService: WalletService,
     @InjectModel(MedLabOrder.name)
     private readonly labOrderModel: Model<MedLabOrderDocument>,
+    @InjectModel(User.name) private readonly userModel: Model<UserDocument>,
   ) {}
 
   async create(
@@ -61,20 +64,23 @@ export class MedLabStockService {
     return issue;
   }
 
-  async updateStock(id: string, updateDto: Partial<MedLabStock>) {
+  async updateStock(id: string, updateDto: Partial<MedLabStock>, userId: string) {
     const stock = await this.stockModel.findById(id);
     if (!stock) throw new NotFoundException('Stock not found');
+    if (String(stock.user) !== String(userId)) throw new ForbiddenException('You can only edit your own tests.');
 
     if (updateDto.name) stock.name = updateDto.name;
     if (updateDto.price !== undefined) stock.price = updateDto.price;
     return stock.save();
   }
 
-  async delete(id: string): Promise<{ message: string }> {
-    const result = await this.stockModel.findByIdAndDelete(id);
-    if (!result) {
+  async delete(id: string, userId: string): Promise<{ message: string }> {
+    const stock = await this.stockModel.findById(id);
+    if (!stock) {
       throw new NotFoundException('Test not found');
     }
+    if (String(stock.user) !== String(userId)) throw new ForbiddenException('You can only delete your own tests.');
+    await this.stockModel.findByIdAndDelete(id);
     return { message: 'test deleted successfully' };
   }
 
@@ -87,7 +93,7 @@ export class MedLabStockService {
   }
 
   async createLabOrder(dto: CreateLabOrderDto): Promise<any> {
-    const { testIds, userId, labId, diagnosisNote } = dto;
+    const { testIds, userId, labId, diagnosisNote, withHomeService } = dto;
 
     // Fetch all selected tests
     const tests = await this.stockModel.find({
@@ -99,7 +105,15 @@ export class MedLabStockService {
       throw new NotFoundException('No matching tests found for this lab.');
     }
 
-    const totalAmount = tests.reduce((sum, t) => sum + (t.price ?? 0), 0);
+    const testsTotal = tests.reduce((sum, t) => sum + (t.price ?? 0), 0);
+
+    // Home service uses the fee the lab set on its profile
+    let homeServiceFee = 0;
+    if (withHomeService) {
+      const lab = await this.userModel.findById(labId).select('homeServiceFee').lean();
+      homeServiceFee = Math.max(0, Number((lab as any)?.homeServiceFee) || 0);
+    }
+    const totalAmount = testsTotal + homeServiceFee;
 
     // Deduct from patient wallet
     const userWallet = await this.walletService.getWalletByUserId(userId);
@@ -140,6 +154,8 @@ export class MedLabStockService {
       totalAmount,
       status: 'pending',
       diagnosisNote,
+      withHomeService: !!withHomeService,
+      homeServiceFee,
     } as any);
 
     return {
@@ -147,6 +163,7 @@ export class MedLabStockService {
       message: 'Lab tests booked. The lab has been notified.',
       orderId: order._id,
       totalAmount,
+      homeServiceFee,
       diagnosisNote: diagnosisNote ?? '',
     };
   }

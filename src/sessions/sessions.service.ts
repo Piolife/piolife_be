@@ -38,6 +38,11 @@ import {
 import { TransactionType } from 'src/wallet/schema/wallet.schema';
 import { NotificationService } from 'src/services/notifications/notification.service';
 
+// Never sent to the other party in a consultation: login secrets, bank
+// details, and contact details (the PRD forbids exchanging contacts).
+const PUBLIC_USER_EXCLUDE =
+  '-password -bankDetails -fcmToken -googleId -email -phoneNumber -alternativePhoneNumber -alternatePhoneNumber';
+
 @Injectable()
 export class SessionsService {
   constructor(
@@ -58,6 +63,8 @@ export class SessionsService {
   async findMatchingPractitioners(dto: BookSessionDto): Promise<any> {
     const query: any = {
       role: UserRole.MEDICAL_PRACTITIONER,
+      // PRD: a doctor collecting a payout is not available until they press OK
+      payoutPending: { $ne: true },
     };
 
     if (dto.languageProficiency?.length) {
@@ -65,7 +72,20 @@ export class SessionsService {
     }
 
     if (dto.specialty?.length) {
-      query.specialty = { $in: dto.specialty };
+      // PRD: a patient who picks "Others" is routed to a general medicine
+      // doctor, who refers them on. Those doctors choose "General Medicine"
+      // as their specialty.
+      const matchSpecialties = [...dto.specialty];
+      const others = await this.medicalIssueModel
+        .find({ _id: { $in: dto.specialty } as any, name: /^others$/i })
+        .lean();
+      if (others.length) {
+        const generalMedicine = await this.medicalIssueModel
+          .find({ name: /^general medicine/i })
+          .lean();
+        matchSpecialties.push(...generalMedicine.map((g: any) => String(g._id)));
+      }
+      query.specialty = { $in: matchSpecialties };
     }
 
     let specialtyDetails: any[] = [];
@@ -98,6 +118,7 @@ export class SessionsService {
       .find(query)
       .sort({ isOnline: -1 })
 
+      .select(PUBLIC_USER_EXCLUDE)
       .lean();
 
     // ✅ Map specialties
@@ -136,6 +157,7 @@ export class SessionsService {
       .find(query)
       .sort({ isOnline: -1 })
 
+      .select(PUBLIC_USER_EXCLUDE)
       .lean();
 
     if (!matchedPractitioners.length) {
@@ -332,15 +354,138 @@ export class SessionsService {
     createConsultationDto: CreateConsultationDto,
     userId: string,
   ): Promise<Consultations> {
-    // Just record the consultation — no wallet deduction here.
-    // Wallet is debited by the frontend BEFORE the call starts (pay4Consultation.tsx)
-    // and again credited to the practitioner inside createPrescription().
+    // The fee is set here from the issue prices (PRD: a price per health
+    // issue), never taken from the client. The patient's wallet holds this
+    // amount (wallet reserve) and the doctor is paid when the report is in.
+    const issueIds = createConsultationDto.issueIds ?? [];
+    if (!issueIds.length) {
+      throw new BadRequestException('Select at least one health issue.');
+    }
+    const issues = await this.medicalIssueModel.find({ _id: { $in: issueIds } as any }).lean();
+    if (issues.length !== new Set(issueIds).size) {
+      throw new BadRequestException('One or more health issues were not found.');
+    }
+    const amount = issues.reduce((sum, i: any) => sum + (i.price ?? 0), 0);
+
+    const { practitionerId: _ignored, status: _status, amount: _clientAmount, ...details } =
+      createConsultationDto as any;
     const consultation = await this.consultationModel.create({
-      ...createConsultationDto,
+      ...details,
       userId,
-      status: createConsultationDto.status ?? 'pending',
+      amount,
+      status: 'pending',
     });
     return consultation;
+  }
+
+  /** Patient, the doctor on the consultation (or any doctor before one is assigned), or admin. */
+  async assertConsultationParticipant(
+    consultationId: string,
+    user: { userId: string; role?: string },
+  ): Promise<void> {
+    const consultation = await this.consultationModel.findById(consultationId).lean();
+    if (!consultation) throw new NotFoundException('Consultation not found');
+    const me = user?.userId?.toString();
+    const allowed =
+      user?.role === 'admin' ||
+      consultation.userId?.toString() === me ||
+      (user?.role === UserRole.MEDICAL_PRACTITIONER &&
+        (!consultation.practitionerId || consultation.practitionerId.toString() === me));
+    if (!allowed) throw new ForbiddenException('Access denied.');
+  }
+
+  /** The doctor answers the call: record them on the consultation. */
+  async doctorJoinsConsultation(consultationId: string, doctorId: string) {
+    const consultation = await this.consultationModel.findById(consultationId).lean();
+    if (!consultation) throw new NotFoundException('Consultation not found');
+    if (consultation.status === 'completed') {
+      throw new BadRequestException('This consultation is already completed.');
+    }
+    if (consultation.practitionerId && consultation.practitionerId.toString() !== doctorId) {
+      throw new ForbiddenException('This consultation is assigned to another doctor.');
+    }
+    // Touches updatedAt, which starts the doctor's access to the patient's history
+    return this.consultationModel
+      .findByIdAndUpdate(consultationId, { practitionerId: doctorId }, { new: true })
+      .lean();
+  }
+
+  /**
+   * PRD "patient files" shown to the doctor during the call: patient ID,
+   * the current consultation, the most recent previous one, and the medical
+   * history grouped by what the patient consulted for. Only the doctor on
+   * this consultation can open it.
+   */
+  async getPatientFile(consultationId: string, doctorId: string) {
+    const consultation = await this.consultationModel.findById(consultationId).lean();
+    if (!consultation) throw new NotFoundException('Consultation not found');
+    if (consultation.practitionerId?.toString() !== doctorId) {
+      throw new ForbiddenException('Only the doctor on this consultation can open the patient file.');
+    }
+
+    const patient: any = await this.userModel
+      .findById(consultation.userId)
+      .select('username firstName gender dateOfBirth')
+      .lean();
+
+    const records = await this.prescriptionModel
+      .find({ userId: consultation.userId, consultationId: { $ne: consultationId } })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const issueIds = [...new Set(records.map((r: any) => r.medicalIssueId).filter(Boolean))];
+    const issues = await this.medicalIssueModel.find({ _id: { $in: issueIds } as any }).select('name').lean();
+    const issueName = new Map(issues.map((i: any) => [String(i._id), i.name]));
+
+    const doctorIds = [...new Set(records.map((r: any) => r.practitionerId).filter(Boolean))];
+    const doctors = await this.userModel.find({ _id: { $in: doctorIds } as any }).select('username').lean();
+    const doctorTag = new Map(doctors.map((d: any) => [String(d._id), d.username]));
+
+    const history = records.map((r: any) => ({
+      _id: r._id,
+      date: r.createdAt,
+      issue: issueName.get(String(r.medicalIssueId)) ?? 'General',
+      doctorId: doctorTag.get(String(r.practitionerId)) ?? null,
+      complaint: r.complaint || r.complain || '',
+      diagnosis: r.diagnosis ?? '',
+      prescription: r.prescription ?? '',
+      advice: r.advice ?? '',
+      referral: r.referral ?? '',
+    }));
+
+    const historyByIssue: Record<string, any[]> = {};
+    for (const h of history) (historyByIssue[h.issue] ??= []).push(h);
+
+    const age = patient?.dateOfBirth
+      ? Math.floor((Date.now() - new Date(patient.dateOfBirth).getTime()) / (365.25 * 86400000))
+      : null;
+
+    return {
+      patient: {
+        patientId: patient?.username ?? null,
+        firstName: patient?.firstName ?? null,
+        gender: patient?.gender ?? null,
+        age: Number.isFinite(age) ? age : null,
+      },
+      current: {
+        issues: consultation.issues ?? [],
+        callType: consultation.callType,
+        language: consultation.language,
+      },
+      recent: history[0] ?? null,
+      historyByIssue,
+    };
+  }
+
+  /** PRD: a doctor may read a patient's history for two hours after consulting them. */
+  async doctorHasRecentAccess(doctorId: string, patientId: string): Promise<boolean> {
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const recent = await this.consultationModel.exists({
+      userId: patientId,
+      practitionerId: doctorId,
+      updatedAt: { $gte: twoHoursAgo },
+    } as any);
+    return !!recent;
   }
 
   async markConsultationAwaitingPrescription(consultationId: string): Promise<any> {
@@ -395,6 +540,7 @@ export class SessionsService {
       .find({
         _id: { $in: [userId, ...practitionerIds] } as any,
       })
+      .select(PUBLIC_USER_EXCLUDE)
       .lean();
 
     // fetch all related medical issues
@@ -446,6 +592,7 @@ export class SessionsService {
       .find({
         _id: { $in: [practitionerId, ...userIds] } as any,
       })
+      .select(PUBLIC_USER_EXCLUDE)
       .lean();
 
     const userMap = new Map(users.map((u) => [u._id.toString(), u]));
@@ -473,12 +620,26 @@ export class SessionsService {
       throw new BadRequestException('UserId and PractitionerId are required.');
     }
 
+    // A report always belongs to a paid consultation of this patient, and is
+    // written once — it is what pays the doctor.
+    if (!dto.consultationId) {
+      throw new BadRequestException('consultationId is required.');
+    }
+    const consultation = await this.consultationModel.findById(dto.consultationId).lean();
+    if (!consultation) throw new NotFoundException('Consultation not found.');
+    if (consultation.userId?.toString() !== userId.toString()) {
+      throw new BadRequestException('This consultation belongs to another patient.');
+    }
+    if (consultation.status === 'completed') {
+      throw new BadRequestException('A report has already been submitted for this consultation.');
+    }
+    if (consultation.practitionerId && consultation.practitionerId.toString() !== practitionerId.toString()) {
+      throw new ForbiddenException('This consultation is assigned to another doctor.');
+    }
+
     // If medicalIssueId wasn't passed, fall back to the value stored on the consultation
-    if (!medicalIssueId && dto.consultationId) {
-      const consultation = await this.consultationModel
-        .findById(dto.consultationId)
-        .lean();
-      const raw = consultation?.medicalIssueId;
+    if (!medicalIssueId) {
+      const raw = consultation.medicalIssueId ?? consultation.issueIds?.[0];
       if (raw) medicalIssueId = raw.toString();
     }
 
@@ -487,19 +648,9 @@ export class SessionsService {
     const advice = dto.prognosis ?? dto.advice ?? '';
     const diagnosis = dto.diagnosis ?? '';
 
-    // Capture the patient's reservation (debit patient) then credit the doctor.
-    // capture() returns the reserved amount; if no reservation exists (legacy call
-    // or consultationId missing) fall back to the medicalIssue price lookup.
-    let feeAmount = 0;
-    if (dto.consultationId) {
-      feeAmount = await this.walletService.capture(userId, dto.consultationId);
-    }
-
-    // Fallback: no reservation found — derive fee from medicalIssueId (old flow)
-    if (feeAmount === 0 && medicalIssueId) {
-      const medicalIssue = await this.medicalIssueModel.findById(medicalIssueId);
-      feeAmount = medicalIssue?.price ?? 0;
-    }
+    // Capture the patient's held fee and pay the doctor their share of it.
+    // No hold, no payment: the doctor is never paid money the patient did not pay.
+    const feeAmount = await this.walletService.capture(userId, dto.consultationId);
 
     const practitionerWallet =
       await this.walletService.getWalletByUserId(practitionerId);
@@ -508,11 +659,12 @@ export class SessionsService {
     }
 
     if (feeAmount > 0) {
-      practitionerWallet.balance += feeAmount;
+      const doctorShare = Math.floor(feeAmount * 0.5);
+      practitionerWallet.balance += doctorShare;
       practitionerWallet.transactions.push({
-        amount: feeAmount,
+        amount: doctorShare,
         type: TransactionType.CONSULTATION_FEE,
-        description: `Consultation fee from patient ${userId}`,
+        description: `Consultation fee (50% of PC ${feeAmount})`,
         timestamp: new Date(),
       });
       await practitionerWallet.save();
@@ -525,13 +677,11 @@ export class SessionsService {
       { $inc: { consultationCount: 1 } },
     );
 
-    // Mark the consultation as completed and stamp practitionerId if missing
-    if (dto.consultationId) {
-      await this.consultationModel.findByIdAndUpdate(dto.consultationId, {
-        status: 'completed',
-        practitionerId,
-      });
-    }
+    // Mark the consultation as completed and stamp the doctor on it
+    await this.consultationModel.findByIdAndUpdate(dto.consultationId, {
+      status: 'completed',
+      practitionerId,
+    });
 
     // Save the prescription with all fields
     const prescription = new this.prescriptionModel({
@@ -565,6 +715,7 @@ export class SessionsService {
     // Fetch all practitioners in one query
     const practitioners = await this.userModel
       .find({ _id: { $in: practitionerIds } as any })
+      .select(PUBLIC_USER_EXCLUDE)
       .lean();
 
     // Map for quick lookup
@@ -589,7 +740,8 @@ export class SessionsService {
     const userIds = prescriptions.map((p) => p.userId);
 
     // Fetch all users in one query
-    const users = await this.userModel.find({ _id: { $in: userIds } as any }).lean();
+    const users = await this.userModel.find({ _id: { $in: userIds } as any }).select(PUBLIC_USER_EXCLUDE)
+      .lean();
 
     // Map for quick lookup
     const userMap = new Map(users.map((u) => [u._id.toString(), u]));

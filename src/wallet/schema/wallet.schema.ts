@@ -22,6 +22,13 @@ export enum TransactionType {
   LAB_TEST_PAYMENT = 'LAB_TEST_PAYMENT',
   LAB_TEST_REVENUE = 'LAB_TEST_REVENUE',
   STOCK_SALE = 'STOCK_SALE',
+  WELCOME_BONUS = 'welcome_bonus',
+  REFUND = 'refund',
+  EMERGENCY_REVENUE = 'emergency_revenue',
+  ESTATE_PAYMENT = 'estate_payment',
+  CREDIT = 'credit',
+  DEBIT = 'debit',
+  SUBSCRIPTION = 'subscription',
 }
 
 interface Reservation {

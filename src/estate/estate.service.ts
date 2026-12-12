@@ -10,6 +10,7 @@ import { Model } from 'mongoose';
 import { EstateOrder, EstateOrderDocument } from './schema/estate-order.schema';
 import { CreateEstateOrderDto, MakeInstalmentDto } from './dto/estate.dto';
 import { WalletService } from '../wallet/wallet.service';
+import { TransactionType } from '../wallet/schema/wallet.schema';
 
 const DEFAULT_CHARGE = 5000;
 const MAX_STRAIGHT_DEFAULTS = 6;
@@ -51,6 +52,7 @@ export class EstateService {
       userId,
       firstPayment,
       `Pioland first payment: Plot ${dto.plotNumber}, ${dto.estateName}`,
+      TransactionType.ESTATE_PAYMENT,
     );
 
     const now = new Date();
@@ -102,6 +104,7 @@ export class EstateService {
       userId,
       amount,
       `Pioland instalment: Plot ${order.plotNumber}, ${order.estateName}`,
+      TransactionType.ESTATE_PAYMENT,
     );
 
     const now = new Date();

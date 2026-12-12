@@ -26,6 +26,7 @@ import * as bcrypt from 'bcryptjs';
 import { JwtService } from '@nestjs/jwt';
 import { EmailService } from 'src/services/email/email.sevice';
 import { WalletService } from 'src/wallet/wallet.service';
+import { TransactionType } from 'src/wallet/schema/wallet.schema';
 import { SnowflakeIdGenerator } from 'utils/idGenerator';
 import { getDistanceFromLatLonInKm } from 'utils/haversine';
 import { UpdateUserDto } from './dto/update-user.dto';
@@ -33,6 +34,10 @@ import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
 
 const snowflakeIdGenerator = new SnowflakeIdGenerator();
+
+// Fields never returned in public listings (doctors, nearby pharmacies and labs)
+const PUBLIC_PROFILE_EXCLUDE =
+  '-password -bankDetails -fcmToken -googleId -email -phoneNumber -alternativePhoneNumber -alternatePhoneNumber';
 
 @Injectable()
 export class UserService {
@@ -199,7 +204,7 @@ export class UserService {
       const referrer = await this.userModel.findOne({ username: referralCode });
 
       if (referrer) {
-        await this.walletService.credit(referrer._id, 20, 'Referral bonus');
+        await this.walletService.credit(referrer._id, 10, 'Referral bonus', TransactionType.REFERRAL_BONUS);
         referrer.referralCount = (referrer.referralCount || 0) + 1;
         await referrer.save();
       }
@@ -225,7 +230,7 @@ export class UserService {
 
     // PRD: 200 PioCoins signup bonus for every new user
     if (role === UserRole.CLIENT) {
-      await this.walletService.credit(createdUser._id, 200, 'Welcome bonus — 200 PioCoins');
+      await this.walletService.credit(createdUser._id, 200, 'Welcome bonus — 200 PioCoins', TransactionType.WELCOME_BONUS);
     }
 
     return {
@@ -620,24 +625,32 @@ export class UserService {
       query.languageProficiency = { $in: languages };
     }
 
-    return this.userModel.find(query).select('-password').exec();
+    return this.userModel.find(query).select(PUBLIC_PROFILE_EXCLUDE).exec();
   }
 
   async findNearbySpecializedUsers(
-    lat: number,
-    lng: number,
+    coords: { latitude: number; longitude: number } | undefined,
     radiusKm = 50,
     rolesToInclude: UserRole[] = [
       UserRole.PHAMACY_SERVICES,
       UserRole.MEDICAL_LAB_SERVICES,
     ],
-  ): Promise<(User & { distance: number })[]> {
+  ): Promise<(User & { distance?: number })[]> {
     const users = await this.userModel
-      .find({
-        role: { $in: rolesToInclude },
-      })
-      .select('-password')
+      .find({ role: { $in: rolesToInclude } })
+      .select(PUBLIC_PROFILE_EXCLUDE)
       .exec();
+
+    // No location: list every facility of the role, alphabetically
+    if (!coords) {
+      return users
+        .map((user) => user.toObject())
+        .sort((a: any, b: any) =>
+          String(a.pharmacyName ?? a.medicalLabName ?? '').localeCompare(
+            String(b.pharmacyName ?? b.medicalLabName ?? ''),
+          ),
+        );
+    }
 
     const nearbyUsers: (User & { distance: number })[] = [];
 
@@ -649,8 +662,8 @@ export class UserService {
         continue;
 
       const distance = getDistanceFromLatLonInKm(
-        lat,
-        lng,
+        coords.latitude,
+        coords.longitude,
         user.latitude,
         user.longitude,
       );
@@ -692,12 +705,68 @@ export class UserService {
 
     if (!user) throw new NotFoundException('User not found');
 
-    const referralEarnings = (user.referralCount ?? 0) * 20;
+    const referralEarnings = (user.referralCount ?? 0) * 10;
 
     return {
       referralCode: user.referralCode ?? user.username ?? '',
       referralCount: user.referralCount ?? 0,
       referralEarnings,
     };
+  }
+
+  async findOrCreateGoogleUser(payload: {
+    email: string;
+    firstName: string;
+    lastName: string;
+    googleId: string;
+    picture?: string;
+    role: string;
+  }): Promise<UserDocument> {
+    // Check existing account by googleId first, then email+role
+    let user = await this.userModel.findOne({ googleId: payload.googleId });
+
+    if (!user) {
+      user = await this.userModel.findOne({
+        email: { $regex: new RegExp(`^${payload.email}$`, 'i') },
+        role: payload.role,
+      });
+    }
+
+    if (user) {
+      if (!user.googleId) {
+        user.googleId = payload.googleId;
+        await user.save();
+      }
+      return user;
+    }
+
+    // Create new user — Google has already verified the email
+    const username = await this.generateUniqueUsername(
+      payload.firstName,
+      payload.lastName,
+      '',
+      payload.role as UserRole,
+    );
+
+    const newUser = await this.userModel.create({
+      _id: snowflakeIdGenerator.generate(),
+      email: payload.email.toLowerCase(),
+      firstName: payload.firstName,
+      lastName: payload.lastName,
+      role: payload.role,
+      googleId: payload.googleId,
+      username,
+      isVerified: true,
+      password: await bcrypt.hash(`google_${payload.googleId}_${Date.now()}`, 10),
+      ...(payload.picture && { profilePicture: payload.picture }),
+    });
+
+    await this.walletService.createWallet(newUser._id);
+
+    if (payload.role === UserRole.CLIENT) {
+      await this.walletService.credit(newUser._id, 200, 'Welcome bonus — 200 PioCoins', TransactionType.WELCOME_BONUS);
+    }
+
+    return newUser;
   }
 }

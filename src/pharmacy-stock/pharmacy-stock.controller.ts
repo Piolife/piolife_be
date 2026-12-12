@@ -100,10 +100,12 @@ export class PharmacyStockController {
       withDelivery?: boolean;
       prescriptionId?: string;
     },
+    @Req() req: RequestWithUser,
   ) {
+    // The payer is always the logged-in user, never an ID from the request body
     return this.service.createOrder(
       body.drugIds,
-      body.userId,
+      req.user.userId,
       body.pharmacyId,
       body.quantities,
       body.withDelivery,
@@ -122,25 +124,70 @@ export class PharmacyStockController {
   @Post('buy')
   @UseGuards(AuthGuard('jwt'))
   @ApiOperation({ summary: 'Buy stock items (legacy endpoint)' })
-  async buyItems(@Body() dto: BuyItemDto) {
-    return this.service.buyItems(dto.items, dto.userId, dto.practitionerId);
+  async buyItems(@Body() dto: BuyItemDto, @Req() req: RequestWithUser) {
+    return this.service.buyItems(dto.items, req.user.userId, dto.practitionerId);
   }
 
   @Patch(':id')
   @ApiOperation({ summary: 'Update stock item' })
-  updateStock(@Param('id') id: string, @Body() dto: Partial<PharmacyStock>) {
-    return this.service.updateStock(id, dto);
+  @UseGuards(AuthGuard('jwt'))
+  updateStock(@Param('id') id: string, @Body() dto: Partial<PharmacyStock>, @Req() req: RequestWithUser) {
+    return this.service.updateStock(id, dto, req.user.userId);
   }
 
   @Delete(':id')
   @ApiOperation({ summary: 'Delete a stock item' })
-  delete(@Param('id') id: string) {
-    return this.service.delete(id);
+  @UseGuards(AuthGuard('jwt'))
+  delete(@Param('id') id: string, @Req() req: RequestWithUser) {
+    return this.service.delete(id, req.user.userId);
   }
 
   @Get('sales/:userId')
   @ApiOperation({ summary: 'Get sales for a pharmacy' })
   async getSales(@Param('userId') userId: string) {
     return this.service.getSales(userId);
+  }
+
+  // Patient shares their prescription with a pharmacy → notification fired to pharmacy
+  @Post('share-prescription')
+  @UseGuards(AuthGuard('jwt'))
+  @ApiOperation({
+    summary: 'Share patient prescription with a pharmacy and notify pharmacist',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['pharmacyId', 'patientId'],
+      properties: {
+        pharmacyId: { type: 'string' },
+        patientId: { type: 'string' },
+        prescriptionId: {
+          type: 'string',
+          description: 'Optional — backend resolves latest if omitted',
+        },
+      },
+    },
+  })
+  async sharePrescrition(
+    @Body()
+    body: {
+      pharmacyId: string;
+      patientId: string;
+      prescriptionId?: string;
+    },
+  ) {
+    return this.service.sharePrescritionWithPharmacy(
+      body.pharmacyId,
+      body.patientId,
+      body.prescriptionId,
+    );
+  }
+
+  // Pharmacist views all incoming prescription shares
+  @Get('rx-requests/:pharmacyId')
+  @ApiOperation({ summary: 'Get all prescription share requests for a pharmacy' })
+  @ApiParam({ name: 'pharmacyId', required: true })
+  async getRxRequests(@Param('pharmacyId') pharmacyId: string) {
+    return this.service.getRxSharesByPharmacy(pharmacyId);
   }
 }

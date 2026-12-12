@@ -29,7 +29,7 @@ import {
 } from '@nestjs/common';
 import { WalletService } from './wallet.service';
 import axios from 'axios';
-import { Wallet } from './schema/wallet.schema';
+import { TransactionType, Wallet, WalletDocument } from './schema/wallet.schema';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import * as dotenv from 'dotenv';
@@ -43,6 +43,8 @@ import {
 } from '@nestjs/swagger';
 import { JwtAuthGuard } from 'src/auth/jwt-auth.guard';
 import { User, UserDocument } from 'src/user/Schema/user.schema';
+import { Consultations, ConsultationsDocument } from 'src/sessions/schema/consultations.schema';
+import { Payout, PayoutDocument, PayoutStatus } from './schema/payout.schema';
 import * as crypto from 'crypto';
 
 dotenv.config();
@@ -52,6 +54,13 @@ if (!PAYSTACK_SECRET_KEY) {
   throw new Error('PAYSTACK_SECRET_KEY is not set in environment variables');
 }
 
+// Prices per the PRD (PioCoins). days = how long the plan lasts.
+const SUBSCRIPTION_PLANS: Record<string, { cost: number; days: number; label: string }> = {
+  vip: { cost: 100000, days: 365, label: 'VIP' },
+  vvip: { cost: 300000, days: 365, label: 'VVIP' },
+  health_insurance: { cost: 50000, days: 30, label: 'Health Insurance' },
+};
+
 @ApiTags('Wallet')
 @Controller('wallet')
 export class WalletController {
@@ -60,6 +69,9 @@ export class WalletController {
   constructor(
     private readonly walletService: WalletService,
     @InjectModel(User.name) private readonly userModel: Model<UserDocument>,
+    @InjectModel(Wallet.name) private readonly walletModel: Model<WalletDocument>,
+    @InjectModel(Consultations.name) private readonly consultationModel: Model<ConsultationsDocument>,
+    @InjectModel(Payout.name) private readonly payoutModel: Model<PayoutDocument>,
   ) {}
 
   @ApiExcludeEndpoint()
@@ -135,9 +147,20 @@ export class WalletController {
     @Req() req: any,
   ) {
     if (req.user?.userId?.toString() !== userId) throw new ForbiddenException('Access denied.');
-    if (!body.amount || body.amount <= 0) throw new BadRequestException('Amount must be > 0.');
     if (!body.consultationId) throw new BadRequestException('consultationId is required.');
-    await this.walletService.reserve(userId, body.amount, body.consultationId);
+
+    // Hold the price the server set for this consultation — never an amount
+    // chosen by the app, so a patient cannot underpay the doctor.
+    const consultation = await this.consultationModel.findById(body.consultationId).lean();
+    if (!consultation || consultation.userId?.toString() !== userId) {
+      throw new NotFoundException('Consultation not found.');
+    }
+    if (consultation.status === 'completed') {
+      throw new BadRequestException('This consultation is already completed.');
+    }
+    const amount = consultation.amount ?? 0;
+    if (amount <= 0) throw new BadRequestException('This consultation has no price.');
+    await this.walletService.reserve(userId, amount, body.consultationId);
     const balance = await this.walletService.getWalletBalance(userId);
     return { success: true, ...balance };
   }
@@ -225,21 +248,85 @@ export class WalletController {
     const user = await this.userModel.findById(userId);
     if (!user) throw new NotFoundException('User not found.');
 
-    // Record as a pending withdrawal transaction so admin can see it
-    await this.walletService.addTransaction(userId, {
-      amount: body.amount,
-      type: 'withdrawal',
-      description: `Payout request ₦${body.amount} — pending admin approval`,
-      timestamp: new Date(),
-      status: 'pending',
+    // PRD: Credit Me is frozen until the previous payout is paid and confirmed (OK)
+    const open = await this.payoutModel.exists({
+      userId,
+      status: { $in: [PayoutStatus.PENDING, PayoutStatus.PAID] },
     });
+    if (open) {
+      throw new BadRequestException(
+        'You already have a payout in progress. Confirm it with OK once it is paid, then request the next one.',
+      );
+    }
+
+    // Take the amount out of the balance now, so the same earnings cannot be
+    // requested twice. Atomic: fails if the balance does not cover it.
+    const wallet = await this.walletModel.findOneAndUpdate(
+      { userId, balance: { $gte: body.amount } },
+      {
+        $inc: { balance: -body.amount },
+        $push: {
+          transactions: {
+            amount: body.amount,
+            type: 'withdrawal',
+            description: `Payout request PC ${body.amount} — pending admin approval`,
+            timestamp: new Date(),
+            status: 'pending',
+          },
+        },
+      },
+      { new: true },
+    );
+    if (!wallet) {
+      throw new BadRequestException('Payout is more than your available balance.');
+    }
+
+    const bank: any = Array.isArray(user.bankDetails) ? user.bankDetails[0] : user.bankDetails;
+    const payout = await this.payoutModel.create({
+      userId,
+      role: user.role,
+      amount: body.amount,
+      status: PayoutStatus.PENDING,
+      bankDetails: bank
+        ? { bankName: bank.bankName, accountName: bank.accountName, accountNumber: bank.accountNumber }
+        : undefined,
+    });
+    await this.userModel.updateOne({ _id: userId as any }, { payoutPending: true });
 
     return {
       success: true,
       message: 'Payout request submitted. Admin will process within 24 hours.',
       amount: body.amount,
+      payoutId: payout._id,
       bankDetails: user.bankDetails ?? null,
     };
+  }
+
+  // ── Payout statement and OK (PRD: Credit Me → paid → OK) ─────────────────
+  @Get(':userId/payouts')
+  @UseGuards(JwtAuthGuard)
+  async getPayouts(@Param('userId') userId: string, @Req() req: any) {
+    if (req.user?.userId?.toString() !== userId) throw new ForbiddenException('Access denied.');
+    return this.payoutModel.find({ userId }).sort({ createdAt: -1 }).lean();
+  }
+
+  @Post(':userId/payouts/:payoutId/confirm')
+  @UseGuards(JwtAuthGuard)
+  async confirmPayout(
+    @Param('userId') userId: string,
+    @Param('payoutId') payoutId: string,
+    @Req() req: any,
+  ) {
+    if (req.user?.userId?.toString() !== userId) throw new ForbiddenException('Access denied.');
+    const payout = await this.payoutModel.findOneAndUpdate(
+      { _id: payoutId, userId, status: PayoutStatus.PAID },
+      { status: PayoutStatus.CONFIRMED, confirmedAt: new Date() },
+      { new: true },
+    );
+    if (!payout) throw new BadRequestException('Only a paid payout can be confirmed.');
+    // Available to patients again
+    await this.userModel.updateOne({ _id: userId as any }, { payoutPending: false });
+    return payout;
   }
 
   // ── VIP / App-data subscription ──────────────────────────────────────────
@@ -248,44 +335,59 @@ export class WalletController {
   // Costs: basic = 2000, vip = 5000, app_data = 500 (PioCoins)
   @Post('subscribe')
   @UseGuards(JwtAuthGuard)
-  @ApiOperation({ summary: 'Subscribe to a VIP or App Data plan' })
+  @ApiOperation({ summary: 'Subscribe to a VIP, VVIP or health insurance plan' })
   @ApiBody({
     schema: {
       type: 'object',
-      required: ['userId', 'tier'],
+      required: ['tier'],
       properties: {
-        userId: { type: 'string' },
-        tier: { type: 'string', enum: ['basic', 'vip', 'app_data'] },
+        tier: { type: 'string', enum: Object.keys(SUBSCRIPTION_PLANS) },
       },
     },
   })
-  async subscribe(@Body() body: { userId: string; tier: string }) {
-    const TIER_COSTS: Record<string, number> = {
-      basic: 2000,
-      vip: 5000,
-      app_data: 500,
-    };
-    const cost = TIER_COSTS[body.tier];
-    if (!cost) {
+  async subscribe(@Body() body: { tier: string }, @Req() req: any) {
+    // Always the logged-in user — a userId in the body is ignored
+    const userId = req.user?.userId?.toString();
+    const plan = SUBSCRIPTION_PLANS[body.tier];
+    if (!plan) {
       throw new BadRequestException(`Invalid subscription tier: ${body.tier}`);
     }
-    const wallet = await this.walletService.getWalletByUserId(body.userId);
-    if (!wallet || wallet.balance < cost) {
+
+    // Atomic: only succeeds if the balance covers the plan
+    const wallet = await this.walletModel.findOneAndUpdate(
+      { userId, balance: { $gte: plan.cost } },
+      {
+        $inc: { balance: -plan.cost },
+        $push: {
+          transactions: {
+            amount: plan.cost,
+            type: TransactionType.SUBSCRIPTION,
+            description: `${plan.label} subscription`,
+            timestamp: new Date(),
+          },
+        },
+      },
+      { new: true },
+    );
+    if (!wallet) {
+      const current = await this.walletService.getWalletByUserId(userId);
       throw new BadRequestException(
-        `Insufficient balance. Required: ₦${cost}, Available: ₦${wallet?.balance ?? 0}`,
+        `Insufficient balance. Required: PC ${plan.cost}, Available: PC ${current?.balance ?? 0}`,
       );
     }
-    wallet.balance -= cost;
-    wallet.transactions.push({
-      amount: cost,
-      type: 'WITHDRAWAL' as any,
-      description: `${body.tier.toUpperCase()} subscription`,
-      timestamp: new Date(),
-    } as any);
-    await wallet.save();
+
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + plan.days);
+    await this.userModel.updateOne(
+      { _id: userId as any },
+      { subscriptionTier: body.tier, subscriptionExpiresAt: expiresAt },
+    );
+
     return {
       success: true,
-      message: `${body.tier} subscription activated successfully.`,
+      message: `${plan.label} subscription activated.`,
+      tier: body.tier,
+      expiresAt,
       newBalance: wallet.balance,
     };
   }

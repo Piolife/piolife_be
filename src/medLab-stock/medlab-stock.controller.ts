@@ -72,15 +72,17 @@ export class MedLabStockController {
 
   @Patch(':id')
   @ApiOperation({ summary: 'Update a lab test' })
-  updateStock(@Param('id') id: string, @Body() dto: Partial<MedLabStock>) {
-    return this.service.updateStock(id, dto);
+  @UseGuards(AuthGuard('jwt'))
+  updateStock(@Param('id') id: string, @Body() dto: Partial<MedLabStock>, @Req() req: RequestWithUser) {
+    return this.service.updateStock(id, dto, req.user.userId);
   }
 
   // FIX: in original, @Delete(':id') was nested inside the buy handler — separated here
   @Delete(':id')
   @ApiOperation({ summary: 'Delete a lab test' })
-  delete(@Param('id') id: string) {
-    return this.service.delete(id);
+  @UseGuards(AuthGuard('jwt'))
+  delete(@Param('id') id: string, @Req() req: RequestWithUser) {
+    return this.service.delete(id, req.user.userId);
   }
 
   // POST orders — exists in original but diagnosisNote field was dropped by DTO
@@ -88,8 +90,9 @@ export class MedLabStockController {
   @UseGuards(AuthGuard('jwt'))
   @ApiOperation({ summary: 'Create a lab order (debit patient, credit lab)' })
   @ApiResponse({ status: 201, description: 'Lab order created.' })
-  async createLabOrder(@Body() dto: CreateLabOrderDto) {
-    return this.service.createLabOrder(dto);
+  async createLabOrder(@Body() dto: CreateLabOrderDto, @Req() req: RequestWithUser) {
+    // The payer is always the logged-in user, never an ID from the request body
+    return this.service.createLabOrder({ ...dto, userId: req.user.userId });
   }
 
   // FIX: MISSING in original — medlabServices.tsx calls GET /medlab-stock/orders/:userId

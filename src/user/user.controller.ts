@@ -26,6 +26,9 @@ import {
   HttpException,
   Patch,
   UseGuards,
+  Req,
+  ForbiddenException,
+  BadRequestException,
 } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { UserService } from './user.service';
@@ -48,6 +51,25 @@ export type Role =
   | 'emergency_services'
   | 'real_estate_services'
   | 'insurance_services';
+
+const SEARCHABLE_FACILITY_ROLES: UserRole[] = [
+  UserRole.PHAMACY_SERVICES,
+  UserRole.MEDICAL_LAB_SERVICES,
+];
+
+// Fields a user may never set on their own profile
+const PROTECTED_PROFILE_FIELDS = ['role', 'email', 'password', 'username', 'status'];
+
+const isSelfOrAdmin = (req: any, userId: string): boolean =>
+  req.user?.userId?.toString() === userId || req.user?.role === UserRole.ADMIN;
+
+// Admin accounts are created directly in the database, never through signup
+const assertPublicRole = (role?: string) => {
+  const normalized = role?.toString().trim().toLowerCase();
+  if (normalized === UserRole.ADMIN) {
+    throw new BadRequestException('Invalid role specified.');
+  }
+};
 
 @ApiTags(' User Auth')
 @Controller('users')
@@ -136,59 +158,40 @@ export class UserController {
   @ApiResponse({ status: 400, description: 'Invalid query parameters' })
   @ApiResponse({ status: 404, description: 'No users found' })
   async getNearbySpecializedUsers(
-    @Query('lat') lat: string,
-    @Query('lng') lng: string,
+    @Query('lat') lat?: string,
+    @Query('lng') lng?: string,
     @Query('radius') radius: string = '50',
     @Query('role') role?: string,
   ) {
-    const latitude = parseFloat(lat);
-    const longitude = parseFloat(lng);
     const radiusKm = parseFloat(radius);
-
-    if (
-      isNaN(latitude) ||
-      isNaN(longitude) ||
-      isNaN(radiusKm) ||
-      radiusKm <= 0
-    ) {
-      return {
-        message: 'Invalid lat, lng or radius',
-        statusCode: 400,
-      };
+    if (isNaN(radiusKm) || radiusKm <= 0) {
+      throw new BadRequestException('Invalid radius');
     }
 
-    // Map string role to enum (optional filter)
-    let rolesToInclude: UserRole[] = [
-      UserRole.PHAMACY_SERVICES,
-      UserRole.MEDICAL_LAB_SERVICES,
-    ];
-
-    if (role) {
-      const trimmedRole = role.trim().toLowerCase();
-      if (Object.values(UserRole).includes(trimmedRole as UserRole)) {
-        rolesToInclude = [trimmedRole as UserRole];
-      } else {
-        return {
-          message: `Invalid role. Must be one of: ${Object.values(UserRole).join(', ')}`,
-          statusCode: 400,
-        };
+    // Location is optional: without it every facility of the role is listed
+    let coords: { latitude: number; longitude: number } | undefined;
+    if (lat !== undefined || lng !== undefined) {
+      const latitude = parseFloat(lat ?? '');
+      const longitude = parseFloat(lng ?? '');
+      if (isNaN(latitude) || isNaN(longitude)) {
+        throw new BadRequestException('Invalid lat or lng');
       }
+      coords = { latitude, longitude };
     }
 
-    const users = await this.userService.findNearbySpecializedUsers(
-      latitude,
-      longitude,
-      radiusKm,
-      rolesToInclude,
-    );
-
-    if (users.length === 0) {
-      return {
-        message: `No ${role} found within ${radiusKm} km `,
-      };
+    // Only facilities can be searched — never clients, doctors or admins
+    let rolesToInclude: UserRole[] = [...SEARCHABLE_FACILITY_ROLES];
+    if (role) {
+      const trimmedRole = role.trim().toLowerCase() as UserRole;
+      if (!SEARCHABLE_FACILITY_ROLES.includes(trimmedRole)) {
+        throw new BadRequestException(
+          `Invalid role. Must be one of: ${SEARCHABLE_FACILITY_ROLES.join(', ')}`,
+        );
+      }
+      rolesToInclude = [trimmedRole];
     }
 
-    return users;
+    return this.userService.findNearbySpecializedUsers(coords, radiusKm, rolesToInclude);
   }
 
   // @UseGuards(JwtAuthGuard)
@@ -213,8 +216,17 @@ export class UserController {
   @ApiResponse({ status: 400, description: 'Invalid User ID' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 404, description: 'User not found' })
-  async getUser(@Param('id') id: string): Promise<User> {
-    return this.userService.getUserById(id);
+  @UseGuards(AuthGuard('jwt'))
+  async getUser(@Param('id') id: string, @Req() req: any): Promise<User> {
+    const user = await this.userService.getUserById(id);
+    if (isSelfOrAdmin(req, id)) return user;
+
+    // Other users may see a public profile, never bank or device details
+    const publicProfile: any =
+      typeof (user as any).toObject === 'function' ? (user as any).toObject() : { ...user };
+    delete publicProfile.bankDetails;
+    delete publicProfile.fcmToken;
+    return publicProfile;
   }
 
   @Post('create')
@@ -305,6 +317,7 @@ export class UserController {
   @ApiResponse({ status: 400, description: 'Bad request or validation error' })
   @ApiResponse({ status: 409, description: 'User already exists' })
   async createUser(@Body() createUserDto: CreateUserDto) {
+    assertPublicRole(createUserDto.role);
     return this.userService.createUser(createUserDto);
   }
 
@@ -456,6 +469,92 @@ export class UserController {
   async logout(@Body() body: LogoutDto) {
     return this.userService.logout(body.userId);
   }
+
+  @Post('google-auth')
+  @ApiOperation({ summary: 'Sign in or sign up with Google' })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['idToken'],
+      properties: {
+        idToken: { type: 'string', description: 'Google ID token from client' },
+        role: { type: 'string', default: 'client' },
+      },
+    },
+  })
+  async googleAuth(@Body() body: { idToken: string; role?: string }) {
+    const { OAuth2Client } = await import('google-auth-library');
+    const clientId = this.configService.get<string>('GOOGLE_CLIENT_ID');
+    const client = new OAuth2Client(clientId);
+
+    let googlePayload: any;
+    try {
+      const ticket = await client.verifyIdToken({
+        idToken: body.idToken,
+        audience: clientId,
+      });
+      googlePayload = ticket.getPayload();
+    } catch {
+      throw new UnauthorizedException('Invalid or expired Google token');
+    }
+
+    if (!googlePayload?.email) {
+      throw new UnauthorizedException('Google token is missing email');
+    }
+
+    const role = body.role || 'client';
+    assertPublicRole(role);
+
+    const user = await this.userService.findOrCreateGoogleUser({
+      email: googlePayload.email,
+      firstName: googlePayload.given_name || googlePayload.name?.split(' ')[0] || 'User',
+      lastName: googlePayload.family_name || googlePayload.name?.split(' ').slice(1).join(' ') || '',
+      googleId: googlePayload.sub,
+      picture: googlePayload.picture,
+      role,
+    });
+
+    const token = this.jwtService.sign(
+      { user_id: user._id, username: user.username, email: user.email, role: user.role },
+      { secret: this.configService.get<string>('JWT_SECRET'), expiresIn: '24h' },
+    );
+
+    const streamClient = StreamChat.getInstance(
+      this.configService.get<string>('STREAM_API_KEY') || 'fvct7vwrd7ps',
+      this.configService.get<string>('STREAM_API_SECRET'),
+    );
+    const streamToken = streamClient.createToken(user._id);
+
+    await this.userService.setUserOnlineStatus(user._id, true);
+    this.presenceGateway.server.emit('userStatusChanged', { userId: user._id, isOnline: true });
+
+    return {
+      message: 'Google sign-in successful',
+      user: {
+        id: user._id,
+        token,
+        streamToken,
+        isVerified: true,
+        email: user.email,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        otherName: user.otherName,
+        username: user.username,
+        phoneNumber: user.phoneNumber,
+        gender: user.gender,
+        dateOfBirth: user.dateOfBirth,
+        profilePicture: user.profilePicture,
+        role: user.role,
+        referralCode: user.referralCode,
+        referralCount: user.referralCount,
+        specialty: user.specialty,
+        ward: user.ward,
+        localGovernmentArea: user.localGovernmentArea,
+        stateOfResidence: user.stateOfResidence,
+        isOnline: true,
+      },
+    };
+  }
   @Post('request-password-reset')
   @ApiOperation({ summary: 'Request a password reset' })
   @ApiResponse({
@@ -549,11 +648,19 @@ export class UserController {
   @ApiBody({ type: UpdateUserDto })
   @ApiResponse({ status: 200, description: 'User updated', type: User })
   @ApiResponse({ status: 404, description: 'User not found' })
+  @UseGuards(AuthGuard('jwt'))
   async updateUser(
     @Param('id') id: string,
     @Body() updateUserDto: UpdateUserDto,
+    @Req() req: any,
   ): Promise<User> {
-    return this.userService.updateUser(id, updateUserDto);
+    if (!isSelfOrAdmin(req, id)) throw new ForbiddenException('Access denied.');
+
+    // Identity and access fields cannot be changed through a profile update:
+    // role and email go through admin, password through change/reset-password.
+    const update: any = { ...updateUserDto };
+    for (const field of PROTECTED_PROFILE_FIELDS) delete update[field];
+    return this.userService.updateUser(id, update);
   }
 
   @Patch(':id/fcm-token')
@@ -561,7 +668,9 @@ export class UserController {
   async updateFcmToken(
     @Param('id') id: string,
     @Body('fcmToken') fcmToken: string,
+    @Req() req: any,
   ) {
+    if (!isSelfOrAdmin(req, id)) throw new ForbiddenException('Access denied.');
     if (!fcmToken) return { message: 'no token provided' };
     await this.userService.updateUser(id, { fcmToken } as any);
     return { message: 'FCM token saved' };

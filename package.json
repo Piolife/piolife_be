@@ -9,7 +9,7 @@
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
-    "start:prod": "node dist/main",
+    "start:prod": "node dist/src/main",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
     "test": "jest",
     "test:watch": "jest --watch",
@@ -17,7 +17,10 @@
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "build": "NODE_OPTIONS='--max_old_space_size=1024' nest build",
-    "start": "NODE_OPTIONS='--max_old_space_size=1024' nest start"
+    "start": "NODE_OPTIONS='--max_old_space_size=1024' nest start",
+    "seed:issues": "ts-node -r tsconfig-paths/register seed.ts",
+    "seed:local": "ts-node -r tsconfig-paths/register scripts/seed-local.ts",
+    "test:local": "node scripts/e2e-local.mjs"
   },
   "dependencies": {
     "@nestjs/cache-manager": "^3.0.1",
@@ -42,6 +45,7 @@
     "cloudinary": "^2.10.0",
     "firebase-admin": "^14.2.0",
     "flake-idgen": "^1.4.0",
+    "google-auth-library": "^11.0.0",
     "handlebars": "^4.7.9",
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",

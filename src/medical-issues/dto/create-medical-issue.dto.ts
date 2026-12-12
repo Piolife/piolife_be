@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsNumber } from 'class-validator';
+import { IsString, IsOptional, IsNumber, Min } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class CreateMedicalIssueDto {
@@ -18,5 +18,6 @@ export class CreateMedicalIssueDto {
 
   @ApiProperty({ description: 'Price of consultation for this issue', example: 5000 })
   @IsNumber()
+  @Min(0)
   price: number;
 }

@@ -5,7 +5,7 @@
  * can see the doctor's diagnostic instructions. Original DTO silently dropped it.
  */
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsArray, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { IsArray, IsBoolean, IsNotEmpty, IsOptional, IsString } from 'class-validator';
 
 export class CreateLabOrderDto {
   @ApiProperty({ description: 'IDs of the tests being ordered' })
@@ -30,4 +30,9 @@ export class CreateLabOrderDto {
   @IsString()
   @IsOptional()
   diagnosisNote?: string;
+
+  @ApiPropertyOptional({ description: "Add the lab's home service fee" })
+  @IsBoolean()
+  @IsOptional()
+  withHomeService?: boolean;
 }

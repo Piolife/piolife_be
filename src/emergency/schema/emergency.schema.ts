@@ -6,7 +6,7 @@ const snowflakeIdGenerator = new SnowflakeIdGenerator();
 
 export type EmergencyStockDocument = EmergencyStock & Document;
 
-@Schema()
+@Schema({ timestamps: true })
 export class EmergencyStock {
   @Prop({
     type: String,
@@ -15,20 +15,33 @@ export class EmergencyStock {
   })
   _id: string;
 
-  @Prop({ required: true })
+  // Location details are optional: a caller at the scene sends GPS only
+  @Prop({ default: '' })
   state: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   ward: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   lga: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   natureOfIncident: string;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   address: string;
+
+  @Prop({ default: '' })
+  landmark: string;
+
+  @Prop({ type: Number })
+  latitude?: number;
+
+  @Prop({ type: Number })
+  longitude?: number;
+
+  @Prop({ type: Number })
+  distanceKm?: number;
 
   @Prop({ required: true })
   services_amount: number;

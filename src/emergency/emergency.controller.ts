@@ -13,6 +13,7 @@ import {
   Body,
   UseGuards,
   Req,
+  ForbiddenException,
   Get,
   Param,
 } from '@nestjs/common';
@@ -25,8 +26,14 @@ import { AuthGuard } from '@nestjs/passport';
 import { EmergencyStockService } from './emergency.service';
 
 interface RequestWithUser extends Request {
-  user: { userId: string; username: string };
+  user: { userId: string; username: string; role?: string };
 }
+
+const assertSelfOrAdmin = (req: RequestWithUser, userId: string) => {
+  if (req.user?.userId?.toString() !== userId && req.user?.role !== 'admin') {
+    throw new ForbiddenException('Access denied.');
+  }
+};
 
 @ApiTags('Emergency Stock')
 @Controller('emergency-stock')
@@ -68,7 +75,12 @@ export class EmergencyStockController {
   @UseGuards(AuthGuard('jwt'))
   @ApiOperation({ summary: 'Get all emergencies for a facility' })
   @ApiParam({ name: 'facilityId', required: true })
-  async getEmergenciesByFacility(@Param('facilityId') facilityId: string) {
+  async getEmergenciesByFacility(
+    @Param('facilityId') facilityId: string,
+    @Req() req: RequestWithUser,
+  ) {
+    // Includes callers' phone numbers — only the facility itself (or admin)
+    assertSelfOrAdmin(req, facilityId);
     return this.service.getEmergenciesByFacility(facilityId);
   }
 
@@ -77,7 +89,11 @@ export class EmergencyStockController {
   @UseGuards(AuthGuard('jwt'))
   @ApiOperation({ summary: 'Get all emergency requests made by a client' })
   @ApiParam({ name: 'userId', required: true })
-  async getEmergenciesByClient(@Param('userId') userId: string) {
+  async getEmergenciesByClient(
+    @Param('userId') userId: string,
+    @Req() req: RequestWithUser,
+  ) {
+    assertSelfOrAdmin(req, userId);
     return this.service.getEmergenciesByClient(userId);
   }
 }

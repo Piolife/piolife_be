@@ -47,6 +47,15 @@ export class WalletService {
       throw new NotFoundException('Wallet not found for user.');
     }
 
+    // A Paystack reference is credited once, ever. The app's deposit call and
+    // the Paystack webhook both arrive for the same payment.
+    const alreadyCredited = await this.walletModel.exists({
+      'transactions.transactionRef': reference,
+    });
+    if (alreadyCredited) {
+      return { success: true, message: 'Deposit already credited', deposit: null };
+    }
+
     const depositTransaction = {
       amount,
       timestamp: new Date(),
@@ -64,8 +73,10 @@ export class WalletService {
       creditAmount = amount - loanRepaid;
     }
 
+    // The reference condition makes this atomic: if both calls race past the
+    // check above, only one update matches and the other credits nothing.
     const updatedWallet = await this.walletModel.findOneAndUpdate(
-      { userId },
+      { userId, 'transactions.transactionRef': { $ne: reference } },
       {
         $push: { transactions: depositTransaction },
         $inc: { balance: creditAmount, loanBalance: -loanRepaid },
@@ -74,7 +85,7 @@ export class WalletService {
     );
 
     if (!updatedWallet) {
-      throw new NotFoundException('Failed to update wallet.');
+      return { success: true, message: 'Deposit already credited', deposit: null };
     }
 
     return {
@@ -263,7 +274,12 @@ export class WalletService {
     );
   }
 
-  async credit(userId: string, amount: number, description: string) {
+  async credit(
+    userId: string,
+    amount: number,
+    description: string,
+    type: TransactionType = TransactionType.CREDIT,
+  ) {
     const wallet = await this.walletModel.findOne({ userId });
 
     if (!wallet) {
@@ -273,13 +289,18 @@ export class WalletService {
     wallet.balance += amount;
     wallet.transactions.push({
       amount,
-      type: TransactionType.REFERRAL_BONUS,
+      type,
       description: description,
       timestamp: new Date(),
     });
     await wallet.save();
   }
-  async debit(userId: string, amount: number, description: string) {
+  async debit(
+    userId: string,
+    amount: number,
+    description: string,
+    type: TransactionType = TransactionType.DEBIT,
+  ) {
     const wallet = await this.walletModel.findOne({ userId });
 
     if (!wallet) {
@@ -309,7 +330,7 @@ export class WalletService {
 
     wallet.transactions.push({
       amount,
-      type: TransactionType.EMERGENCY_PAYMENT, // you may want a proper enum type for emergency debit
+      type,
       description,
       timestamp: new Date(),
     });

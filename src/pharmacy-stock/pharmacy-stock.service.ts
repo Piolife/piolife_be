@@ -3,6 +3,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
@@ -21,7 +22,16 @@ import {
   PharmacySale,
   PharmacySaleDocument,
 } from './schema/pharmacyOrder.schema';
+import {
+  PharmacyRxShare,
+  PharmacyRxShareDocument,
+} from './schema/pharmacy-rx-share.schema';
 import { WalletService } from 'src/wallet/wallet.service';
+import { NotificationService } from 'src/services/notifications/notification.service';
+import {
+  Prescription,
+  PrescriptionDocument,
+} from 'src/sessions/schema/prescription.schema';
 
 @Injectable()
 export class PharmacyStockService {
@@ -38,7 +48,14 @@ export class PharmacyStockService {
     @InjectModel(PharmacySale.name)
     private pharmacySaleModel: Model<PharmacySaleDocument>,
 
+    @InjectModel(PharmacyRxShare.name)
+    private rxShareModel: Model<PharmacyRxShareDocument>,
+
+    @InjectModel(Prescription.name)
+    private prescriptionModel: Model<PrescriptionDocument>,
+
     private readonly walletService: WalletService,
+    private readonly notificationService: NotificationService,
   ) {}
 
   async createOrder(
@@ -60,10 +77,18 @@ export class PharmacyStockService {
     }
 
     // If quantities map provided, multiply each drug price × qty; else count as 1
-    const totalAmount = drugs.reduce((sum, d) => {
+    const drugsTotal = drugs.reduce((sum, d) => {
       const qty = quantities ? (quantities[d._id.toString()] ?? 1) : 1;
       return sum + (d.price ?? 0) * qty;
     }, 0);
+
+    // Home delivery uses the fee the pharmacy set on its profile
+    let deliveryFee = 0;
+    if (withDelivery) {
+      const pharmacy = await this.userModel.findById(pharmacyId).select('homeServiceFee').lean();
+      deliveryFee = Math.max(0, Number((pharmacy as any)?.homeServiceFee) || 0);
+    }
+    const totalAmount = drugsTotal + deliveryFee;
 
     // Deduct from buyer wallet (direct model access — same pattern as buyItems)
     const userWallet = await this.walletModel.findOne({ userId });
@@ -109,6 +134,7 @@ export class PharmacyStockService {
       status: 'pending',
       // Extra fields stored as metadata (schema is flexible via timestamps)
       ...(withDelivery !== undefined && { withDelivery }),
+      deliveryFee,
       ...(prescriptionId && { prescriptionId }),
     });
 
@@ -117,6 +143,7 @@ export class PharmacyStockService {
       message: 'Order placed successfully. Pharmacy notified.',
       orderId: sale._id,
       totalAmount,
+      deliveryFee,
     };
   }
 
@@ -286,28 +313,127 @@ export class PharmacyStockService {
 
   // pharmacy.service.ts
 
-  async updateStock(id: string, updateDto: Partial<PharmacyStock>) {
+  async updateStock(id: string, updateDto: Partial<PharmacyStock>, userId: string) {
     const stock = await this.stockModel.findById(id);
     if (!stock) throw new NotFoundException('Stock not found');
+    if (String(stock.user) !== String(userId)) throw new ForbiddenException('You can only edit your own drugs.');
 
     if (updateDto.name) stock.name = updateDto.name;
     if (updateDto.price !== undefined) stock.price = updateDto.price;
     if (updateDto.description) stock.description = updateDto.description;
     if (updateDto.image) stock.image = updateDto.image;
 
+    // The edit form shows the current quantity, so the value replaces it
     if (updateDto.quantity !== undefined) {
-      stock.quantity += updateDto.quantity;
+      stock.quantity = Math.max(0, Number(updateDto.quantity) || 0);
       stock.status = stock.quantity > 0 ? 'AVAILABLE' : 'OUT_OF_STOCK';
     }
 
     return stock.save();
   }
 
-  async delete(id: string): Promise<{ message: string }> {
-    const result = await this.stockModel.findByIdAndDelete(id);
-    if (!result) {
+  async delete(id: string, userId: string): Promise<{ message: string }> {
+    const stock = await this.stockModel.findById(id);
+    if (!stock) {
       throw new NotFoundException('Pharmacy not found');
     }
+    if (String(stock.user) !== String(userId)) throw new ForbiddenException('You can only delete your own drugs.');
+    await this.stockModel.findByIdAndDelete(id);
     return { message: 'Pharmacy Stock deleted successfully' };
+  }
+
+  async sharePrescritionWithPharmacy(
+    pharmacyId: string,
+    patientId: string,
+    prescriptionId?: string,
+  ): Promise<any> {
+    // Resolve latest prescription if not provided
+    let resolvedRxId = prescriptionId;
+    if (!resolvedRxId) {
+      const latestRx = await this.prescriptionModel
+        .findOne({ userId: patientId })
+        .sort({ createdAt: -1 })
+        .lean();
+      if (!latestRx) {
+        throw new BadRequestException('No prescription found for this patient.');
+      }
+      resolvedRxId = latestRx._id.toString();
+    }
+
+    // Re-use existing share record if already sent — just re-notify
+    const existing = await this.rxShareModel
+      .findOne({ prescriptionId: resolvedRxId, pharmacyId })
+      .lean();
+
+    const pharmacy = await this.userModel
+      .findById(pharmacyId)
+      .select('fcmToken pharmacyName firstName')
+      .lean();
+
+    const patient = await this.userModel
+      .findById(patientId)
+      .select('firstName lastName')
+      .lean();
+
+    const patientName = patient
+      ? `${patient.firstName ?? ''} ${patient.lastName ?? ''}`.trim()
+      : 'A patient';
+
+    if (pharmacy?.fcmToken) {
+      await this.notificationService.sendToDevice(
+        pharmacy.fcmToken,
+        'New Prescription Request',
+        `${patientName} has shared their prescription. Please prepare the prescribed drugs.`,
+        {
+          type: 'prescription_share',
+          prescriptionId: resolvedRxId,
+          patientId,
+        },
+      );
+    }
+
+    if (existing) {
+      await this.rxShareModel.findByIdAndUpdate(existing._id, {
+        status: 'pending',
+      });
+      return { ...existing, status: 'pending' };
+    }
+
+    return this.rxShareModel.create({
+      prescriptionId: resolvedRxId,
+      pharmacyId,
+      patientId,
+      status: 'pending',
+    });
+  }
+
+  async getRxSharesByPharmacy(pharmacyId: string): Promise<any[]> {
+    const shares = await this.rxShareModel
+      .find({ pharmacyId })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const rxIds = shares.map((s) => s.prescriptionId).filter(Boolean);
+    const patientIds = shares.map((s) => s.patientId).filter(Boolean);
+
+    const prescriptions = await this.prescriptionModel
+      .find({ _id: { $in: rxIds } as any })
+      .lean();
+
+    const patients = await this.userModel
+      .find(
+        { _id: { $in: patientIds } as any },
+        { _id: 1, firstName: 1, lastName: 1 },
+      )
+      .lean();
+
+    const rxMap = new Map(prescriptions.map((p) => [p._id.toString(), p]));
+    const patientMap = new Map(patients.map((p) => [p._id.toString(), p]));
+
+    return shares.map((s) => ({
+      ...s,
+      prescription: rxMap.get(s.prescriptionId) ?? null,
+      patient: patientMap.get(s.patientId) ?? null,
+    }));
   }
 }

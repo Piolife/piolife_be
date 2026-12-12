@@ -47,6 +47,7 @@ const SPECIALTIES = [
   { name: 'Pain', description: 'Chronic pain, acute pain, unexplained body pain, joint pain, nerve pain, fibromyalgia.' },
   { name: 'Fever', description: 'High temperature, malaria, typhoid, infections, unexplained fever, chills, night sweats.' },
   { name: 'Others', description: 'Any condition not listed above — patient specifies during consultation.' },
+  { name: 'General Medicine', description: 'Doctors only: general practice. Patients who choose "Others" are routed to these doctors for assessment and referral.' },
 ];
 
 async function seed() {

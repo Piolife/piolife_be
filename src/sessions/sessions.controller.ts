@@ -22,6 +22,7 @@ import {
   UseGuards,
   Req,
   Query,
+  ForbiddenException,
 } from '@nestjs/common';
 import { SessionsService } from './sessions.service';
 import {
@@ -41,8 +42,15 @@ import {
 import { AuthGuard } from '@nestjs/passport';
 
 interface RequestWithUser extends Request {
-  user: { userId: string; username: string };
+  user: { userId: string; username: string; role?: string };
 }
+
+// Medical records are only for the person themselves (or admin)
+const assertSelfOrAdmin = (req: RequestWithUser, userId: string) => {
+  if (req.user?.userId?.toString() !== userId && req.user?.role !== 'admin') {
+    throw new ForbiddenException('Access denied.');
+  }
+};
 
 @ApiTags('Sessions')
 @Controller('sessions')
@@ -52,7 +60,9 @@ export class SessionsController {
   // ── Sessions ──────────────────────────────────────────────────────────────
 
   @Get('pending/:practitionerId')
-  async getPendingSessions(@Param('practitionerId') practitionerId: string) {
+  @UseGuards(AuthGuard('jwt'))
+  async getPendingSessions(@Param('practitionerId') practitionerId: string, @Req() req: RequestWithUser) {
+    assertSelfOrAdmin(req, practitionerId);
     return this.service.getPendingSessionsForPractitioner(practitionerId);
   }
 
@@ -63,18 +73,23 @@ export class SessionsController {
   }
 
   @Get('history/:userId')
-  async getUserSessionHistory(@Param('userId') userId: string) {
+  @UseGuards(AuthGuard('jwt'))
+  async getUserSessionHistory(@Param('userId') userId: string, @Req() req: RequestWithUser) {
     if (!userId) throw new BadRequestException('userId is required');
+    assertSelfOrAdmin(req, userId);
     return this.service.getSessionsForUser(userId);
   }
 
   // FIX: was GET history/:practitionerId — clashes with GET history/:userId (same path)
   @Get('history/practitioner/:practitionerId')
+  @UseGuards(AuthGuard('jwt'))
   async getPractitionerSessionHistory(
     @Param('practitionerId') practitionerId: string,
+    @Req() req: RequestWithUser,
   ) {
     if (!practitionerId)
       throw new BadRequestException('practitionerId is required');
+    assertSelfOrAdmin(req, practitionerId);
     return this.service.getSessionsForPractitionerId(practitionerId);
   }
 
@@ -138,24 +153,30 @@ export class SessionsController {
   }
 
   @Get('consultations/user/:userId')
-  async getConsultationsByUser(@Param('userId') userId: string): Promise<any> {
+  @UseGuards(AuthGuard('jwt'))
+  async getConsultationsByUser(@Param('userId') userId: string, @Req() req: RequestWithUser): Promise<any> {
     if (!userId) throw new BadRequestException('userId is required');
+    assertSelfOrAdmin(req, userId);
     return this.service.getConsultationsByUser(userId);
   }
 
   @Get('consultations/practitioner/:practitionerId')
+  @UseGuards(AuthGuard('jwt'))
   async getConsultationsByPractitioner(
     @Param('practitionerId') practitionerId: string,
+    @Req() req: RequestWithUser,
   ): Promise<any> {
     if (!practitionerId)
       throw new BadRequestException('practitionerId is required');
+    assertSelfOrAdmin(req, practitionerId);
     return this.service.getConsultationsByPractitioner(practitionerId);
   }
 
   @Patch('consultations/:id/awaiting-prescription')
   @UseGuards(AuthGuard('jwt'))
-  async setAwaitingPrescription(@Param('id') id: string) {
+  async setAwaitingPrescription(@Param('id') id: string, @Req() req: RequestWithUser) {
     if (!id) throw new BadRequestException('consultationId is required');
+    await this.service.assertConsultationParticipant(id, req.user);
     try {
       return await this.service.markConsultationAwaitingPrescription(id);
     } catch {
@@ -163,10 +184,26 @@ export class SessionsController {
     }
   }
 
+  @Post('consultations/:id/join')
+  @UseGuards(AuthGuard('jwt'))
+  async doctorJoins(@Param('id') id: string, @Req() req: RequestWithUser) {
+    if (req.user.role !== 'medical_practitioner') {
+      throw new ForbiddenException('Only doctors can join a consultation.');
+    }
+    return this.service.doctorJoinsConsultation(id, req.user.userId);
+  }
+
+  @Get('consultations/:id/patient-file')
+  @UseGuards(AuthGuard('jwt'))
+  async patientFile(@Param('id') id: string, @Req() req: RequestWithUser) {
+    return this.service.getPatientFile(id, req.user.userId);
+  }
+
   @Post('consultations/:id/notify-doctor')
   @UseGuards(AuthGuard('jwt'))
-  async notifyDoctorForPrescription(@Param('id') id: string) {
+  async notifyDoctorForPrescription(@Param('id') id: string, @Req() req: RequestWithUser) {
     if (!id) throw new BadRequestException('consultationId is required');
+    await this.service.assertConsultationParticipant(id, req.user);
     await this.service.notifyDoctorForPrescription(id);
     return { message: 'Doctor notified' };
   }
@@ -181,6 +218,10 @@ export class SessionsController {
     @Req() req: RequestWithUser,
   ) {
     const practitionerId = req.user.userId;
+    // Only doctors write reports — submitting one is what pays the doctor
+    if (req.user.role !== 'medical_practitioner') {
+      throw new ForbiddenException('Only doctors can submit a consultation report.');
+    }
     if ((!dto.userId && !dto.patientId) || !practitionerId) {
       throw new BadRequestException('userId and practitionerId are required');
     }
@@ -190,26 +231,38 @@ export class SessionsController {
   }
 
   @Get('prescriptions/consultation/:consultationId')
+  @UseGuards(AuthGuard('jwt'))
   async getPrescriptionByConsultation(
     @Param('consultationId') consultationId: string,
+    @Req() req: RequestWithUser,
   ): Promise<any> {
     if (!consultationId)
       throw new BadRequestException('consultationId is required');
+    await this.service.assertConsultationParticipant(consultationId, req.user);
     return this.service.getPrescriptionByConsultationId(consultationId);
   }
 
   @Get('prescriptions/user/:userId')
-  async getPrescriptionsByUser(@Param('userId') userId: string): Promise<any> {
+  @UseGuards(AuthGuard('jwt'))
+  async getPrescriptionsByUser(@Param('userId') userId: string, @Req() req: RequestWithUser): Promise<any> {
     if (!userId) throw new BadRequestException('userId is required');
+    // PRD: a doctor may read the patient's history only around their consultation
+    const isSelfOrAdmin = req.user?.userId?.toString() === userId || req.user?.role === 'admin';
+    if (!isSelfOrAdmin && !(await this.service.doctorHasRecentAccess(req.user.userId, userId))) {
+      throw new ForbiddenException('Access denied.');
+    }
     return this.service.getPrescriptionsByUser(userId);
   }
 
   @Get('prescriptions/practitioner/:practitionerId')
+  @UseGuards(AuthGuard('jwt'))
   async getPrescriptionsByPractitioner(
     @Param('practitionerId') practitionerId: string,
+    @Req() req: RequestWithUser,
   ): Promise<any> {
     if (!practitionerId)
       throw new BadRequestException('practitionerId is required');
+    assertSelfOrAdmin(req, practitionerId);
     return this.service.getPrescriptionsByPractitioner(practitionerId);
   }
 }

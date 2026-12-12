@@ -7,7 +7,11 @@ export class RolesGuard implements CanActivate {
   constructor(private readonly reflector: Reflector) {}
 
   canActivate(context: ExecutionContext): boolean {
-    const requiredRoles = this.reflector.get<string[]>(ROLE_KEY, context.getHandler());
+    // Roles may be declared on the handler or on the whole controller
+    const requiredRoles = this.reflector.getAllAndOverride<string[]>(ROLE_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
 
     if (!requiredRoles) return true; 
 

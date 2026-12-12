@@ -7,9 +7,11 @@ import {
   IsEmail,
   ValidateIf,
   IsNumber,
+  Min,
+  IsBoolean,
 } from 'class-validator';
 import { UserRole, UserStatus } from '../enum/user.enum';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 class BankDetailsDto {
@@ -150,6 +152,12 @@ export class CreateUserDto {
   @IsOptional()
   medicalLabName?: string;
 
+  @ApiPropertyOptional({ description: 'Pharmacy delivery / lab home service fee' })
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  homeServiceFee?: number;
+
   @ApiPropertyOptional()
   @IsString()
   @IsOptional()
@@ -164,10 +172,14 @@ export class CreateUserDto {
   @IsOptional()
   languageProficiency?: Array<string>;
 
-  @ApiPropertyOptional()
-  @IsString()
+  // Stored as a boolean. The app sends true/false; older clients sent "yes"/"no".
+  @ApiPropertyOptional({ type: Boolean })
+  @Transform(({ value }) =>
+    typeof value === 'string' ? ['yes', 'true'].includes(value.trim().toLowerCase()) : value,
+  )
+  @IsBoolean()
   @IsOptional()
-  policyAgreement?: string;
+  policyAgreement?: boolean;
 
   @ApiPropertyOptional({ type: [BankDetailsDto] })
   @ValidateIf((dto) => dto.role !== UserRole.CLIENT)

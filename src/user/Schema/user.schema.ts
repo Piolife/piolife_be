@@ -52,6 +52,9 @@ export class User {
   profilePicture: string;
 
   @Prop()
+  googleId?: string;
+
+  @Prop()
   maritalStatus: string;
 
   @Prop()
@@ -119,6 +122,10 @@ export class User {
   @Prop()
   medicalLabName: string;
 
+  // Pharmacy home delivery fee / lab home service fee, set by the facility
+  @Prop({ type: Number, default: 0 })
+  homeServiceFee: number;
+
   @Prop()
   localGovernmentArea: string;
 
@@ -153,6 +160,18 @@ export class User {
 
   @Prop()
   fcmToken?: string;
+
+  // Active VIP / VVIP / health insurance plan (see wallet subscribe)
+  @Prop()
+  subscriptionTier?: string;
+
+  @Prop()
+  subscriptionExpiresAt?: Date;
+
+  // PRD: while a Credit Me payout is open the provider is not offered to new
+  // patients; cleared when they confirm payment with OK
+  @Prop({ type: Boolean, default: false })
+  payoutPending: boolean;
 }
 
 export const UserSchema = SchemaFactory.createForClass(User);

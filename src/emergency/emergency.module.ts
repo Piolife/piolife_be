@@ -11,6 +11,7 @@ import { EmergencyStockService } from './emergency.service';
 import { User, UserSchema } from 'src/user/Schema/user.schema';
 import { WalletModule } from 'src/wallet/wallet.module';
 import { StreamModule } from 'src/stream/stream.module';
+import { NotificationModule } from 'src/services/notifications/notification.module';
 @Module({
   imports: [
     MongooseModule.forFeature([
@@ -20,6 +21,7 @@ import { StreamModule } from 'src/stream/stream.module';
     ]),
     WalletModule,
     StreamModule, // ✅ Makes WalletService available
+    NotificationModule,
   ],
   controllers: [EmergencyStockController],
   providers: [EmergencyStockService],

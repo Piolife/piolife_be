@@ -12,6 +12,8 @@ import {
 } from '@nestjs/swagger';
 import { AuthGuard } from '@nestjs/passport';
 import { EstateService } from './estate.service';
+import { RolesGuard } from '../guards/roles.guard';
+import { Role } from '../guards/role.decorator';
 import { CreateEstateOrderDto, MakeInstalmentDto } from './dto/estate.dto';
 
 interface RequestWithUser extends Request {
@@ -46,7 +48,8 @@ export class EstateController {
 
   // GET /api/v12/estate/orders/user/:userId — admin view
   @Get('orders/user/:userId')
-  @UseGuards(AuthGuard('jwt'))
+  @UseGuards(AuthGuard('jwt'), RolesGuard)
+  @Role('admin')
   @ApiOperation({ summary: "Get a user's property orders (admin)" })
   @ApiParam({ name: 'userId', required: true })
   async getOrdersByUser(@Param('userId') userId: string) {
@@ -81,7 +84,8 @@ export class EstateController {
 
   // PATCH /api/v12/estate/orders/:orderId/default — admin applies default charge
   @Patch('orders/:orderId/default')
-  @UseGuards(AuthGuard('jwt'))
+  @UseGuards(AuthGuard('jwt'), RolesGuard)
+  @Role('admin')
   @ApiOperation({ summary: 'Apply default charge to an overdue order (admin)' })
   async applyDefault(@Param('orderId') orderId: string) {
     return this.estateService.applyDefault(orderId);
@@ -89,7 +93,8 @@ export class EstateController {
 
   // GET /api/v12/estate/orders — admin: all orders
   @Get('orders')
-  @UseGuards(AuthGuard('jwt'))
+  @UseGuards(AuthGuard('jwt'), RolesGuard)
+  @Role('admin')
   @ApiOperation({ summary: 'Get all estate orders (admin)' })
   async getAllOrders() {
     return this.estateService.getAllOrders();

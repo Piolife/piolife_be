@@ -35,6 +35,12 @@ export class MedLabOrder {
 
   @Prop()
   diagnosisNote?: string;
+
+  @Prop()
+  withHomeService?: boolean;
+
+  @Prop({ default: 0 })
+  homeServiceFee?: number;
 }
 
 export const MedLabOrderSchema = SchemaFactory.createForClass(MedLabOrder);

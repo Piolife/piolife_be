@@ -14,6 +14,7 @@ import { CacheModule } from '@nestjs/cache-manager';
 import { MedLabStockModule } from './medLab-stock/medlab-stock.module';
 import { EmergencyStockModule } from './emergency/emergency.module';
 import { EstateModule } from './estate/estate.module';
+import { AdminModule } from './admin/admin.module';
 @Module({
   imports: [
     CacheModule.register({
@@ -41,6 +42,7 @@ import { EstateModule } from './estate/estate.module';
     MedLabStockModule,
     EmergencyStockModule,
     EstateModule,
+    AdminModule,
   ],
   controllers: [],
   providers: [

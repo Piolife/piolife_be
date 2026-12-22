@@ -15,6 +15,8 @@ import { MedLabStockModule } from './medLab-stock/medlab-stock.module';
 import { EmergencyStockModule } from './emergency/emergency.module';
 import { EstateModule } from './estate/estate.module';
 import { AdminModule } from './admin/admin.module';
+import { SettingsModule } from './settings/settings.module';
+import { AccountDeletionModule } from './account-deletion/account-deletion.module';
 @Module({
   imports: [
     CacheModule.register({
@@ -43,6 +45,8 @@ import { AdminModule } from './admin/admin.module';
     EmergencyStockModule,
     EstateModule,
     AdminModule,
+    SettingsModule,
+    AccountDeletionModule,
   ],
   controllers: [],
   providers: [

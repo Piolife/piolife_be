@@ -9,6 +9,8 @@ import { User } from './Schema/user.schema';
 import { WalletService } from '../wallet/wallet.service';
 import { EmailService } from '../services/email/email.sevice';
 import { UserRole } from './enum/user.enum';
+import { SettingsService } from '../settings/settings.service';
+import { TransactionType } from '../wallet/schema/wallet.schema';
 
 // A Mongoose query mock that supports both .exec() and direct await
 const queryOf = (value: any) => ({
@@ -40,6 +42,13 @@ describe('UserService', () => {
     find: jest.fn(),
   };
 
+  const walletService = {
+    createWallet: jest.fn().mockResolvedValue(undefined),
+    credit: jest.fn().mockResolvedValue(undefined),
+    getWalletByUserId: jest.fn(),
+  };
+  const settingsService = { get: jest.fn().mockResolvedValue({ referralBonus: 10 }) };
+
   beforeAll(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -58,8 +67,9 @@ describe('UserService', () => {
         },
         {
           provide: WalletService,
-          useValue: { createWallet: jest.fn().mockResolvedValue(undefined) },
+          useValue: walletService,
         },
+        { provide: SettingsService, useValue: settingsService },
         {
           provide: EmailService,
           useValue: {
@@ -192,6 +202,73 @@ describe('UserService', () => {
         ['pharmacy_services' as any],
       );
       expect(result.map((r) => r.pharmacyName)).toEqual(['Near']);
+    });
+  });
+
+  // ── referral bonus (amount set by admin) ──────────────────────────────────
+  describe('referral bonus', () => {
+    const referrer = () => ({ _id: 'ref-1', referralCount: 2, save: jest.fn().mockResolvedValue(undefined) });
+
+    it('pays the amount admin has set, not a fixed 10', async () => {
+      const r = referrer();
+      userModel.findOne.mockResolvedValueOnce(r);
+      settingsService.get.mockResolvedValueOnce({ referralBonus: 250 });
+
+      await service.payReferralBonus('ADAC000001CL');
+
+      expect(userModel.findOne).toHaveBeenCalledWith({ username: 'ADAC000001CL' });
+      expect(walletService.credit).toHaveBeenCalledWith('ref-1', 250, 'Referral bonus — 250 PioCoins', TransactionType.REFERRAL_BONUS);
+      expect(r.referralCount).toBe(3);
+      expect(r.save).toHaveBeenCalled();
+    });
+
+    it('a bonus of 0 counts the referral but pays nothing', async () => {
+      const r = referrer();
+      userModel.findOne.mockResolvedValueOnce(r);
+      settingsService.get.mockResolvedValueOnce({ referralBonus: 0 });
+
+      await service.payReferralBonus('ADAC000001CL');
+
+      expect(walletService.credit).not.toHaveBeenCalled();
+      expect(r.referralCount).toBe(3);
+    });
+
+    it('ignores an unknown referral code', async () => {
+      userModel.findOne.mockResolvedValueOnce(null);
+      await service.payReferralBonus('NOBODY');
+      expect(walletService.credit).not.toHaveBeenCalled();
+    });
+
+    it('earnings are what was actually paid, even after the amount changed', async () => {
+      userModel.findById.mockReturnValueOnce({
+        select: () => ({ lean: () => Promise.resolve({ username: 'ada', referralCount: 3 }) }),
+      });
+      walletService.getWalletByUserId.mockResolvedValueOnce({
+        transactions: [
+          { type: TransactionType.REFERRAL_BONUS, amount: 10 },
+          { type: TransactionType.REFERRAL_BONUS, amount: 10 },
+          { type: TransactionType.REFERRAL_BONUS, amount: 250 },
+          { type: TransactionType.DEPOSIT, amount: 5000 },
+        ],
+      });
+      settingsService.get.mockResolvedValueOnce({ referralBonus: 250 });
+
+      expect(await service.getReferralInfo('u1')).toEqual({
+        referralCode: 'ada',
+        referralCount: 3,
+        referralEarnings: 270,
+        referralBonus: 250,
+      });
+    });
+
+    it('a user with no wallet yet shows 0 earnings instead of an error', async () => {
+      userModel.findById.mockReturnValueOnce({
+        select: () => ({ lean: () => Promise.resolve({ username: 'new', referralCount: 0 }) }),
+      });
+      walletService.getWalletByUserId.mockRejectedValueOnce(new NotFoundException());
+
+      const info = await service.getReferralInfo('u2');
+      expect(info.referralEarnings).toBe(0);
     });
   });
 });

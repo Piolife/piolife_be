@@ -311,5 +311,65 @@ ok(r.status === 200 && r.data?.totalUsers >= 6, 'admin stats load', String(r.dat
 r = await call('POST', '/users/create', null, { email: 'x@piolife.test', password: 'Test1234!', phoneNumber: '08039999999', firstName: 'X', lastName: 'Y', role: 'admin' });
 ok(r.status === 400, 'cannot sign up as admin', String(r.status));
 
+// Referral bonus set by admin
+{
+  const before = (await call('GET', '/admin/settings', admin.token)).data?.referralBonus;
+  ok(typeof before === 'number', 'admin reads the referral bonus', String(before));
+  r = await call('PATCH', '/admin/settings', client.token, { referralBonus: 999 });
+  ok(r.status === 403, 'a client cannot change the referral bonus', String(r.status));
+  r = await call('PATCH', '/admin/settings', admin.token, { referralBonus: -5 });
+  ok(r.status === 400, 'a negative referral bonus is refused', String(r.status));
+  r = await call('PATCH', '/admin/settings', admin.token, { referralBonus: 250 });
+  ok(r.status === 200 && r.data?.referralBonus === 250, 'admin sets the referral bonus to 250');
+  r = await call('GET', '/settings/rewards');
+  ok(r.data?.referralBonus === 250, 'the app sees the new bonus without logging in', JSON.stringify(r.data));
+  r = await call('GET', `/users/${client.id}/referral`, client.token);
+  ok(r.data?.referralBonus === 250 && typeof r.data?.referralEarnings === 'number', 'referral screen shows the new bonus', JSON.stringify(r.data));
+  await call('PATCH', '/admin/settings', admin.token, { referralBonus: before ?? 10 });
+}
+
+// Account deletion (Google Play requirement)
+{
+  const page = await fetch(target + '/delete-account');
+  const html = await page.text();
+  ok(page.status === 200 && html.includes('Delete your CONZOT+ account'), 'public account deletion page loads');
+  const pp = await fetch(target + '/privacy-policy');
+  ok(pp.status === 200 && (await pp.text()).includes('info@conzotplus.click'), 'public privacy policy loads');
+
+  const form = (body) => fetch(target + '/delete-account', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body),
+  }).then(async (res) => ({ status: res.status, html: await res.text() }));
+  let f = await form({ email: 'not-an-email' });
+  ok(f.status === 200 && f.html.includes('Enter the email address'), 'web form rejects a bad email and shows the form again');
+  f = await form({ email: 'nobody-here@piolife.test', reason: 'testing' });
+  ok(f.status === 200 && f.html.includes('Request received'), 'web form accepts a request');
+  r = await call('POST', '/users/login', null, { email: 'lab@piolife.test', password: 'Test1234!', role: 'medical_lab_services' });
+  ok(r.status < 300, 'a web request does not lock anyone out (anyone can type an email)');
+
+  // In the app: the doctor asks to delete their account
+  r = await call('POST', '/account-deletion/me', doctor.token, { reason: 'E2E test' });
+  ok(r.status < 300, 'doctor asks to delete their account in the app');
+  r = await call('POST', '/users/login', null, { email: 'doctor@piolife.test', password: 'Test1234!', role: 'medical_practitioner' });
+  ok(r.status === 403 && /being deleted/.test(r.data?.message), 'a locked account cannot sign in', String(r.status));
+  r = await call('GET', `/sessions/practitioners?issueIds=${issue._id}&language=English`, client.token);
+  ok(r.status === 200 && Array.isArray(r.data) && !r.data.some((d) => d._id === doctor.id), 'a locked doctor is not offered to patients');
+
+  r = await call('GET', '/admin/deletion-requests?status=pending', client.token);
+  ok(r.status === 403, 'a client cannot see deletion requests', String(r.status));
+  r = await call('GET', '/admin/deletion-requests?status=pending', admin.token);
+  const mineReq = r.data?.requests?.find((x) => x.userIds?.includes(doctor.id));
+  const webReq = r.data?.requests?.find((x) => x.email === 'nobody-here@piolife.test');
+  ok(!!mineReq && mineReq.accounts?.[0]?.walletBalance !== undefined, 'admin sees the request with the wallet balance to settle');
+  ok(!!webReq && webReq.userIds.length === 0, 'admin sees the web request (no matching account)');
+
+  r = await call('PATCH', `/admin/deletion-requests/${mineReq?._id}/reject`, admin.token, { note: 'E2E: cancel' });
+  ok(r.status === 200 && r.data?.status === 'rejected', 'admin cancels the request');
+  r = await call('POST', '/users/login', null, { email: 'doctor@piolife.test', password: 'Test1234!', role: 'medical_practitioner' });
+  ok(r.status < 300, 'cancelling unlocks the account', String(r.status));
+
+  r = await call('PATCH', `/admin/deletion-requests/${webReq?._id}/complete`, admin.token, { note: 'E2E' });
+  ok(r.status === 200 && r.data?.status === 'completed' && !r.data?.email.includes('nobody-here'), 'admin completes a request and its contact details are removed');
+}
+
 console.log(`\n${failures ? failures + ' FAILED' : 'ALL PASSED'}`);
 process.exit(failures ? 1 : 0);

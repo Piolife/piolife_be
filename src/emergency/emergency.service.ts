@@ -22,7 +22,7 @@ import {
 import axios from 'axios';
 import { WalletService } from 'src/wallet/wallet.service';
 import { User, UserDocument } from 'src/user/Schema/user.schema';
-import { UserRole } from 'src/user/enum/user.enum';
+import { UserRole, BLOCKED_STATUSES } from 'src/user/enum/user.enum';
 import { getDistanceFromLatLonInKm } from 'utils/haversine';
 import { StreamService } from 'src/stream/stream.service';
 import { NotificationService } from 'src/services/notifications/notification.service';
@@ -132,7 +132,7 @@ export class EmergencyStockService {
 
     // 4️⃣ Find nearest emergency service provider
     const providers = await this.userModel
-      .find({ role: UserRole.EMERGENCY_SERVICES })
+      .find({ role: UserRole.EMERGENCY_SERVICES, status: { $nin: BLOCKED_STATUSES } })
       .select('-password')
       .exec();
 

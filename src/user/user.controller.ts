@@ -41,7 +41,7 @@ import { User } from './Schema/user.schema';
 import { EmailService } from 'src/services/email/email.sevice';
 import { PresenceGateway } from './presence.gateway';
 import { UpdateUserDto } from './dto/update-user.dto';
-import { UserRole } from './enum/user.enum';
+import { UserRole, blockedStatusMessage } from './enum/user.enum';
 import { StreamChat } from 'stream-chat';
 
 // role.type.ts
@@ -365,6 +365,10 @@ export class UserController {
       throw new UnauthorizedException('Invalid Credentials');
     }
 
+    // Banned accounts and accounts being deleted can't sign in
+    const blocked = blockedStatusMessage(user.status);
+    if (blocked) throw new ForbiddenException(blocked);
+
     if (!user.isVerified) {
       const otp = Math.floor(100000 + Math.random() * 900000).toString();
       const otpToken = this.jwtService.sign(
@@ -513,6 +517,9 @@ export class UserController {
       picture: googlePayload.picture,
       role,
     });
+
+    const blocked = blockedStatusMessage((user as any).status);
+    if (blocked) throw new ForbiddenException(blocked);
 
     const token = this.jwtService.sign(
       { user_id: user._id, username: user.username, email: user.email, role: user.role },

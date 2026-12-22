@@ -19,7 +19,7 @@ import {
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { User, UserDocument } from './Schema/user.schema';
-import { UserRole } from './enum/user.enum';
+import { UserRole, BLOCKED_STATUSES } from './enum/user.enum';
 import { CreateUserDto } from './dto/user.dto';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcryptjs';
@@ -30,6 +30,7 @@ import { TransactionType } from 'src/wallet/schema/wallet.schema';
 import { SnowflakeIdGenerator } from 'utils/idGenerator';
 import { getDistanceFromLatLonInKm } from 'utils/haversine';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { SettingsService } from 'src/settings/settings.service';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
 
@@ -52,6 +53,7 @@ export class UserService {
     private emailService: EmailService,
     @Inject(CACHE_MANAGER)
     private cacheManager: Cache,
+    private readonly settingsService: SettingsService,
   ) {}
 
   async createUser(
@@ -200,15 +202,7 @@ export class UserService {
     }
 
     // Handle referral
-    if (referralCode) {
-      const referrer = await this.userModel.findOne({ username: referralCode });
-
-      if (referrer) {
-        await this.walletService.credit(referrer._id, 10, 'Referral bonus', TransactionType.REFERRAL_BONUS);
-        referrer.referralCount = (referrer.referralCount || 0) + 1;
-        await referrer.save();
-      }
-    }
+    if (referralCode) await this.payReferralBonus(referralCode);
 
     // OTP
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
@@ -619,7 +613,7 @@ export class UserService {
   }
 
   async findAllMedicalPractitioners(languages?: string[]): Promise<User[]> {
-    const query: any = { role: 'medical_practitioner' };
+    const query: any = { role: 'medical_practitioner', status: { $nin: BLOCKED_STATUSES } };
 
     if (languages?.length) {
       query.languageProficiency = { $in: languages };
@@ -637,7 +631,7 @@ export class UserService {
     ],
   ): Promise<(User & { distance?: number })[]> {
     const users = await this.userModel
-      .find({ role: { $in: rolesToInclude } })
+      .find({ role: { $in: rolesToInclude }, status: { $nin: BLOCKED_STATUSES } })
       .select(PUBLIC_PROFILE_EXCLUDE)
       .exec();
 
@@ -696,6 +690,28 @@ export class UserService {
     return updatedUser;
   }
 
+  /**
+   * Credits whoever owns `referralCode` (their username) with the referral
+   * bonus admin has set, and counts the referral. Unknown codes are ignored;
+   * a bonus of 0 still counts the referral but pays nothing.
+   */
+  async payReferralBonus(referralCode: string) {
+    const referrer = await this.userModel.findOne({ username: referralCode });
+    if (!referrer) return;
+
+    const { referralBonus } = await this.settingsService.get();
+    if (referralBonus > 0) {
+      await this.walletService.credit(
+        referrer._id as any,
+        referralBonus,
+        `Referral bonus — ${referralBonus} PioCoins`,
+        TransactionType.REFERRAL_BONUS,
+      );
+    }
+    referrer.referralCount = (referrer.referralCount || 0) + 1;
+    await referrer.save();
+  }
+
   /** GET /users/:id/referral — used by referral.tsx and (tabs)/refer.tsx */
   async getReferralInfo(userId: string) {
     const user = await this.userModel
@@ -705,12 +721,18 @@ export class UserService {
 
     if (!user) throw new NotFoundException('User not found');
 
-    const referralEarnings = (user.referralCount ?? 0) * 10;
+    // What was actually paid: the bonus amount can change over time
+    const wallet: any = await this.walletService.getWalletByUserId(userId).catch(() => null);
+    const referralEarnings = (wallet?.transactions ?? [])
+      .filter((t: any) => t.type === TransactionType.REFERRAL_BONUS)
+      .reduce((sum: number, t: any) => sum + (t.amount ?? 0), 0);
+    const { referralBonus } = await this.settingsService.get();
 
     return {
       referralCode: user.referralCode ?? user.username ?? '',
       referralCount: user.referralCount ?? 0,
       referralEarnings,
+      referralBonus,
     };
   }
 

@@ -1,6 +1,6 @@
 import { AppModule } from './app.module';
 import { config } from 'dotenv';
-import { ValidationPipe } from '@nestjs/common';
+import { ValidationPipe, RequestMethod } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
@@ -28,7 +28,13 @@ async function bootstrap() {
   });
   app.useWebSocketAdapter(new IoAdapter(app));
 
-  app.setGlobalPrefix('api/v12');
+  // Privacy policy and account deletion pages live at the root for Google Play
+  app.setGlobalPrefix('api/v12', {
+    exclude: [
+      { path: 'privacy-policy', method: RequestMethod.GET },
+      { path: 'delete-account', method: RequestMethod.ALL },
+    ],
+  });
   app.setViewEngine('hbs');
 
   app.useGlobalPipes(new ValidationPipe({

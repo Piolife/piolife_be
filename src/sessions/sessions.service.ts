@@ -23,7 +23,7 @@ import {
   MedicalIssue,
   MedicalIssueDocument,
 } from 'src/medical-issues/schema/medical-issue.schema';
-import { UserRole } from 'src/user/enum/user.enum';
+import { UserRole, BLOCKED_STATUSES } from 'src/user/enum/user.enum';
 import * as moment from 'moment';
 
 import { Review, ReviewDocument } from './schema/review.schema';
@@ -65,6 +65,8 @@ export class SessionsService {
       role: UserRole.MEDICAL_PRACTITIONER,
       // PRD: a doctor collecting a payout is not available until they press OK
       payoutPending: { $ne: true },
+      // Banned doctors and accounts being deleted are never offered to patients
+      status: { $nin: BLOCKED_STATUSES },
     };
 
     if (dto.languageProficiency?.length) {
@@ -143,6 +145,7 @@ export class SessionsService {
   async bookSessionWithAnyPractitioner(dto: BookSessionDto) {
     const query: any = {
       role: UserRole.MEDICAL_PRACTITIONER,
+      status: { $nin: BLOCKED_STATUSES },
     };
 
     if (dto.languageProficiency?.length) {

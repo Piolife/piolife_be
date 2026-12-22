@@ -34,6 +34,7 @@ import { MedLabOrder } from '../src/medLab-stock/schema/laborder.schema';
 import { EmergencyStock } from '../src/emergency/schema/emergency.schema';
 import { AdminAlert } from '../src/admin/schema/admin-alert.schema';
 import { Payout } from '../src/wallet/schema/payout.schema';
+import { AccountDeletionRequest } from '../src/account-deletion/schema/deletion-request.schema';
 
 dotenv.config();
 
@@ -174,6 +175,9 @@ async function main() {
   await model(EmergencyStock.name).deleteMany({ $or: [{ caller: { $in: ids } }, { facility: { $in: ids } }] });
   await model(AdminAlert.name).deleteMany({ userId: { $in: ids } });
   await model(Payout.name).deleteMany({ userId: { $in: ids } });
+  await model(AccountDeletionRequest.name).deleteMany({
+    $or: [{ userIds: { $in: ids } }, { email: /@piolife\.test$/ }],
+  });
 
   await drugs.deleteMany({ user: created['Pharmacy'] });
   await drugs.insertMany(
